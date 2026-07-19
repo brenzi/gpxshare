@@ -10,9 +10,11 @@ import android.widget.TextView
 import android.widget.EditText
 import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.Toast
 import android.view.Gravity
+import android.view.View
 import android.graphics.Typeface
 import android.text.InputType
 import androidx.appcompat.app.AppCompatActivity
@@ -28,9 +30,11 @@ class ShareReceiverActivity : AppCompatActivity() {
         const val TAG = "GPXShare"
         const val BLUETOOTH_PACKAGE = "com.android.bluetooth"
         const val BLUETOOTH_OPP_ACTIVITY = "com.android.bluetooth.opp.BluetoothOppLauncherActivity"
+        const val RETRY_DELAY_MS = 3000
     }
 
     private lateinit var statusText: TextView
+    private lateinit var progress: ProgressBar
     private lateinit var coordsText: TextView
     private lateinit var nameField: EditText
     private lateinit var shareButton: Button
@@ -53,6 +57,12 @@ class ShareReceiverActivity : AppCompatActivity() {
             text = "Extracting coordinates…"
         }
         layout.addView(statusText)
+
+        progress = ProgressBar(this).apply {
+            isIndeterminate = true
+            setPadding(0, 24, 0, 24)
+        }
+        layout.addView(progress)
 
         coordsText = TextView(this).apply {
             textSize = 22f
@@ -127,6 +137,9 @@ class ShareReceiverActivity : AppCompatActivity() {
     private var extractedLon: Double? = null
     private var gpxFile: File? = null
 
+    // Set on onDestroy to stop the background retry loop when the view closes.
+    @Volatile private var stopped = false
+
     private fun handleIntent(intent: Intent) {
         val rawText = when (intent.action) {
             Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT) ?: ""
@@ -135,36 +148,73 @@ class ShareReceiverActivity : AppCompatActivity() {
         }
 
         if (rawText.isBlank()) {
+            progress.visibility = View.GONE
             statusText.text = "No text received."
             return
         }
 
-        statusText.text = "Input:\n$rawText\n\nProcessing…"
-
-        // Run extraction in background (may need network for short URL resolution)
+        // Keep retrying until we actually have a location or the user leaves the
+        // screen (onDestroy sets `stopped`). The share buttons stay disabled and
+        // the spinner keeps turning the whole time, so a bogus fallback
+        // coordinate can never be shared.
         Thread {
-            val result = CoordExtractor.extract(rawText)
-            runOnUiThread {
-                if (result != null) {
-                    extractedLat = result.lat
-                    extractedLon = result.lon
+            var attempt = 0
+            while (!stopped) {
+                attempt++
+                val label = if (attempt == 1) "Processing…" else "Retrying… (attempt $attempt)"
+                runOnUiThread {
+                    if (stopped) return@runOnUiThread
+                    progress.visibility = View.VISIBLE
+                    statusText.text = "Input:\n$rawText\n\n$label"
+                }
 
-                    coordsText.text = "%.6f, %.6f".format(result.lat, result.lon)
-                    statusText.text = "✓ ${result.name}\n\nSource: ${result.source}"
+                val result = CoordExtractor.extract(rawText)
+                if (result == null) {
+                    if (!waitBeforeRetry()) break
+                    continue
+                }
 
-                    nameField.setText(result.name)
+                val coord = result
+                runOnUiThread {
+                    if (stopped) return@runOnUiThread
+                    extractedLat = coord.lat
+                    extractedLon = coord.lon
+
+                    val badge = if (coord.viaApi) "🌐 " else ""
+                    coordsText.text = "$badge%.6f, %.6f".format(coord.lat, coord.lon)
+                    statusText.text = "✓ ${coord.name}\n\nSource: ${coord.source}"
+
+                    nameField.setText(coord.name)
                     nameField.isEnabled = true
                     nameField.requestFocus()
 
                     gpxFile = null
                     shareButton.isEnabled = true
                     osmandButton.isEnabled = true
-                } else {
-                    statusText.text = "✗ Could not extract coordinates from:\n\n$rawText"
-                    coordsText.text = ""
+                    progress.visibility = View.GONE
                 }
+                break
             }
         }.start()
+    }
+
+    /** Sleep up to RETRY_DELAY_MS between attempts; returns false if we should stop. */
+    private fun waitBeforeRetry(): Boolean {
+        var slept = 0
+        while (slept < RETRY_DELAY_MS && !stopped) {
+            try {
+                Thread.sleep(200)
+            } catch (e: InterruptedException) {
+                return false
+            }
+            slept += 200
+        }
+        return !stopped
+    }
+
+    override fun onDestroy() {
+        stopped = true
+        super.onDestroy()
     }
 
     private fun generateGpx(lat: Double, lon: Double, name: String): File {

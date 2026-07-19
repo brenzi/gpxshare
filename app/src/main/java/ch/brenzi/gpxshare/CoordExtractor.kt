@@ -3,12 +3,15 @@ package ch.brenzi.gpxshare
 import android.util.Log
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
+import org.json.JSONObject
 
 data class ExtractedCoord(
     val lat: Double,
     val lon: Double,
     val name: String,
-    val source: String
+    val source: String,
+    val viaApi: Boolean = false
 )
 
 object CoordExtractor {
@@ -96,7 +99,50 @@ object CoordExtractor {
             return ExtractedCoord(pageCoords.first, pageCoords.second, name, "Google Maps (page)")
         }
 
+        // Place-ID-only links (…/place/NAME/data=…!1s0x…, with no /@ and no
+        // !3d!4d) carry no coordinates in the URL or the HTML — Google fetches
+        // them via a later XHR. Resolve the place name/address via the Places API.
+        val placeName = extractPlaceNameFromGoogleUrl(resolvedUrl)
+        if (placeName != null) {
+            val apiCoords = resolveViaPlacesApi(placeName)
+            if (apiCoords != null) {
+                return ExtractedCoord(apiCoords.first, apiCoords.second, placeName, "Places API", viaApi = true)
+            }
+        }
+
         return null
+    }
+
+    // Resolve a place name/address to coordinates via Google's Places API
+    // (Find Place from Text). Requires BuildConfig.MAPS_API_KEY (set
+    // MAPS_API_KEY in local.properties). Used only for place-ID-only Google
+    // Maps links, whose coordinates are in neither the URL nor the page HTML.
+    private fun resolveViaPlacesApi(query: String): Pair<Double, Double>? {
+        val key = BuildConfig.MAPS_API_KEY
+        if (key.isBlank()) {
+            Log.w(TAG, "Places API key not set (MAPS_API_KEY in local.properties); cannot resolve '$query'")
+            return null
+        }
+        return try {
+            val input = URLEncoder.encode(query, "UTF-8")
+            val api = "https://maps.googleapis.com/maps/api/place/findplacefromtext/json" +
+                "?input=$input&inputtype=textquery&fields=geometry&key=$key"
+            val root = JSONObject(fetchPage(api, 100000))
+            val status = root.optString("status")
+            val candidates = root.optJSONArray("candidates")
+            if (status == "OK" && candidates != null && candidates.length() > 0) {
+                val loc = candidates.getJSONObject(0)
+                    .getJSONObject("geometry").getJSONObject("location")
+                Log.d(TAG, "resolveViaPlacesApi: '$query' -> ${loc.getDouble("lat")},${loc.getDouble("lng")}")
+                Pair(loc.getDouble("lat"), loc.getDouble("lng"))
+            } else {
+                Log.w(TAG, "resolveViaPlacesApi: status=$status for '$query'")
+                null
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "resolveViaPlacesApi: failed for '$query'", e)
+            null
+        }
     }
 
     private fun extractCoordsFromGoogleUrl(url: String): Pair<Double, Double>? {
@@ -127,6 +173,13 @@ object CoordExtractor {
 
         // Pattern: center=LAT,LON
         Regex("""center=(-?\d+\.\d+),(-?\d+\.\d+)""").find(url)?.let {
+            return Pair(it.groupValues[1].toDouble(), it.groupValues[2].toDouble())
+        }
+
+        // Pattern: /maps/search/LAT,LON — some share links resolve to a search
+        // whose query is the raw coordinate (the ',' may be followed by a '+'
+        // that url-encodes a space).
+        Regex("""/search/(-?\d+\.\d+),\+?(-?\d+\.\d+)""").find(url)?.let {
             return Pair(it.groupValues[1].toDouble(), it.groupValues[2].toDouble())
         }
 
@@ -426,18 +479,11 @@ object CoordExtractor {
                 return Pair(it.groupValues[1].toDouble(), it.groupValues[2].toDouble())
             }
 
-            // Google Maps SPA embeds viewport data as [id, LON, LAT],[0,0,0],
-            // [w,h],zoom in the initial HTML payload. Extract LON,LAT and
-            // return as (lat, lon).
-            Regex("""\d+(?:\.\d+)?,(-?\d{1,3}\.\d{4,}),(-?\d{1,3}\.\d{4,})\],\[0,0,0\]""")
-                .find(html)?.let {
-                    val lon = it.groupValues[1].toDouble()
-                    val lat = it.groupValues[2].toDouble()
-                    if (lat in -90.0..90.0 && lon in -180.0..180.0) {
-                        return Pair(lat, lon)
-                    }
-                }
-
+            // NB: we deliberately do NOT scrape the SPA map-camera center here.
+            // When a link can't be resolved to a place, Google centers the map on
+            // the requester's IP location, so that value is a plausible-but-wrong
+            // fallback (e.g. a coordinate in the user's own country). Better to
+            // return null and let the caller retry.
             Log.w(TAG, "fetchAndExtractCoords: fetched ${html.length} bytes but no coord pattern matched: $url")
         } catch (e: Exception) {
             Log.w(TAG, "fetchAndExtractCoords: failed for $url", e)
