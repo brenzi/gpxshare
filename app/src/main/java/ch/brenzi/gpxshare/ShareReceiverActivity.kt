@@ -1,0 +1,237 @@
+package ch.brenzi.gpxshare
+
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.net.Uri
+import android.os.Bundle
+import android.util.Log
+import android.widget.TextView
+import android.widget.EditText
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.Toast
+import android.view.Gravity
+import android.graphics.Typeface
+import android.text.InputType
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.FileProvider
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.*
+
+class ShareReceiverActivity : AppCompatActivity() {
+
+    private companion object {
+        const val TAG = "GPXShare"
+        const val BLUETOOTH_PACKAGE = "com.android.bluetooth"
+    }
+
+    private lateinit var statusText: TextView
+    private lateinit var coordsText: TextView
+    private lateinit var nameField: EditText
+    private lateinit var shareButton: Button
+    private lateinit var osmandButton: Button
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        val pkgInfo = packageManager.getPackageInfo(packageName, 0)
+        Log.i(TAG, "GPXShare v${pkgInfo.versionName} (build ${pkgInfo.longVersionCode}) starting; intent=${intent?.action}")
+
+        // Build UI programmatically — no XML layout needed
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 48, 48, 48)
+        }
+
+        statusText = TextView(this).apply {
+            textSize = 16f
+            text = "Extracting coordinates…"
+        }
+        layout.addView(statusText)
+
+        coordsText = TextView(this).apply {
+            textSize = 22f
+            typeface = Typeface.MONOSPACE
+            setPadding(0, 32, 0, 32)
+        }
+        layout.addView(coordsText)
+
+        val nameLabel = TextView(this).apply {
+            textSize = 14f
+            text = "Location name (editable):"
+        }
+        layout.addView(nameLabel)
+
+        nameField = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_TEXT
+            hint = "Destination"
+            isEnabled = false
+            setPadding(0, 8, 0, 32)
+        }
+        layout.addView(nameField)
+
+        shareButton = Button(this).apply {
+            text = "Share GPX via Bluetooth"
+            isEnabled = false
+            setOnClickListener { shareGpx() }
+        }
+        layout.addView(shareButton)
+
+        osmandButton = Button(this).apply {
+            text = "Open in OsmAnd"
+            isEnabled = false
+            setPadding(0, 16, 0, 0)
+            setOnClickListener { openInOsmand() }
+        }
+        layout.addView(osmandButton)
+
+        val scroll = ScrollView(this)
+        scroll.addView(layout)
+        setContentView(scroll)
+
+        // Process the incoming intent
+        handleIntent(intent)
+    }
+
+    private var extractedLat: Double? = null
+    private var extractedLon: Double? = null
+    private var gpxFile: File? = null
+
+    private fun handleIntent(intent: Intent) {
+        val rawText = when (intent.action) {
+            Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT) ?: ""
+            Intent.ACTION_VIEW -> intent.dataString ?: ""
+            else -> ""
+        }
+
+        if (rawText.isBlank()) {
+            statusText.text = "No text received."
+            return
+        }
+
+        statusText.text = "Input:\n$rawText\n\nProcessing…"
+
+        // Run extraction in background (may need network for short URL resolution)
+        Thread {
+            val result = CoordExtractor.extract(rawText)
+            runOnUiThread {
+                if (result != null) {
+                    extractedLat = result.lat
+                    extractedLon = result.lon
+
+                    coordsText.text = "%.6f, %.6f".format(result.lat, result.lon)
+                    statusText.text = "✓ ${result.name}\n\nSource: ${result.source}"
+
+                    nameField.setText(result.name)
+                    nameField.isEnabled = true
+                    nameField.requestFocus()
+
+                    gpxFile = null
+                    shareButton.isEnabled = true
+                    osmandButton.isEnabled = true
+                } else {
+                    statusText.text = "✗ Could not extract coordinates from:\n\n$rawText"
+                    coordsText.text = ""
+                }
+            }
+        }.start()
+    }
+
+    private fun generateGpx(lat: Double, lon: Double, name: String): File {
+        val timestamp = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }.format(Date())
+
+        val filename = "nav_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())}.gpx"
+        val file = File(cacheDir, filename)
+
+        // Escape XML special chars in name
+        val safeName = name
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace("\"", "&quot;")
+
+        file.writeText("""<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="GPXShare"
+     xmlns="http://www.topografix.com/GPX/1/1">
+  <wpt lat="$lat" lon="$lon">
+    <name>$safeName</name>
+    <time>$timestamp</time>
+  </wpt>
+</gpx>
+""")
+        return file
+    }
+
+    private fun getShareUri(file: File): Uri {
+        return FileProvider.getUriForFile(this, "${packageName}.fileprovider", file)
+    }
+
+    private fun shareGpx() {
+        val lat = extractedLat ?: return
+        val lon = extractedLon ?: return
+        val name = nameField.text.toString().ifBlank { "Destination" }
+
+        // Generate the GPX on-demand so the user's edits to the name field
+        // are reflected in the shared file.
+        val file = generateGpx(lat, lon, name)
+        gpxFile = file
+        val uri = getShareUri(file)
+
+        val baseIntent = Intent(Intent.ACTION_SEND).apply {
+            // GPX is XML; use text/xml because the AOSP Bluetooth app's SEND
+            // filter accepts text/xml but not application/gpx+xml. The .gpx
+            // extension is preserved in the content URI.
+            type = "text/xml"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+
+        // Target Bluetooth directly — matches the button label "via Bluetooth".
+        val bluetoothIntent = Intent(baseIntent).apply {
+            setPackage(BLUETOOTH_PACKAGE)
+        }
+
+        try {
+            startActivity(bluetoothIntent)
+        } catch (e: ActivityNotFoundException) {
+            Log.w(TAG, "Bluetooth package '$BLUETOOTH_PACKAGE' not installed; falling back to share sheet", e)
+            Toast.makeText(this, "Bluetooth not available, opening share sheet…", Toast.LENGTH_SHORT).show()
+            startActivity(Intent.createChooser(baseIntent, "Share GPX via…"))
+        }
+    }
+
+    private fun openInOsmand() {
+        val lat = extractedLat ?: return
+        val lon = extractedLon ?: return
+        val name = nameField.text.toString().ifBlank { "Destination" }
+
+        // Try OsmAnd's geo intent first
+        val geoUri = Uri.parse("geo:$lat,$lon?q=$lat,$lon($name)")
+        val geoIntent = Intent(Intent.ACTION_VIEW, geoUri).apply {
+            // Try OsmAnd+ first, then free OsmAnd
+            setPackage("net.osmand.plus")
+        }
+
+        try {
+            startActivity(geoIntent)
+        } catch (e: Exception) {
+            // Fall back to free version
+            try {
+                geoIntent.setPackage("net.osmand")
+                startActivity(geoIntent)
+            } catch (e2: Exception) {
+                // Fall back to any geo handler
+                try {
+                    val fallback = Intent(Intent.ACTION_VIEW, geoUri)
+                    startActivity(fallback)
+                } catch (e3: Exception) {
+                    Toast.makeText(this, "No map app found", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+}

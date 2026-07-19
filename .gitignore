@@ -1,0 +1,32 @@
+# Gradle
+.gradle/
+build/
+*/build/
+
+# Local configuration (SDK path, machine-specific)
+local.properties
+
+# IntelliJ / Android Studio
+*.iml
+*.ipr
+*.iws
+.idea/
+
+# Android build artifacts
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+
+# Keystore (don't commit signing keys)
+*.jks
+*.keystore
+
+# Logs / crash dumps
+*.log
+hs_err_pid*
+
+# OS
+.DS_Store
+Thumbs.db
