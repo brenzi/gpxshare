@@ -11,7 +11,7 @@ android {
         applicationId = "ch.brenzi.gpxshare"
         minSdk = 26
         targetSdk = 34
-        versionCode = 3
+        versionCode = 10
         versionName = "1.0"
     }
 
