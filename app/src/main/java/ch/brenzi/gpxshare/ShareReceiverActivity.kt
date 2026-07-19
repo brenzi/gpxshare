@@ -90,9 +90,34 @@ class ShareReceiverActivity : AppCompatActivity() {
         }
         layout.addView(osmandButton)
 
-        val scroll = ScrollView(this)
+        val footer = TextView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            textSize = 12f
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(48, 16, 48, 24)
+            alpha = 0.6f
+            text = "GPX Share ${pkgInfo.versionName} (build ${pkgInfo.longVersionCode})\n" +
+                "built ${BuildConfig.BUILD_TIME}"
+        }
+
+        // ScrollView takes the remaining height (weight 1) so the footer stays
+        // pinned to the bottom of the screen.
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+        }
         scroll.addView(layout)
-        setContentView(scroll)
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(scroll)
+            addView(footer)
+        }
+        setContentView(root)
 
         // Process the incoming intent
         handleIntent(intent)
