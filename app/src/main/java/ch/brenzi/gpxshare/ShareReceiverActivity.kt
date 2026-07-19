@@ -18,6 +18,7 @@ import android.text.InputType
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
 import java.io.File
+import java.text.Normalizer
 import java.text.SimpleDateFormat
 import java.util.*
 
@@ -32,7 +33,7 @@ class ShareReceiverActivity : AppCompatActivity() {
     private lateinit var statusText: TextView
     private lateinit var coordsText: TextView
     private lateinit var nameField: EditText
-    private val btButtons = mutableListOf<Button>()
+    private lateinit var shareButton: Button
     private lateinit var osmandButton: Button
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -74,34 +75,12 @@ class ShareReceiverActivity : AppCompatActivity() {
         }
         layout.addView(nameField)
 
-        // --- TEMPORARY INSTRUMENT ---
-        // One button per candidate OBEX Type header so we can find which type
-        // the naviceiver accepts. The chosen value is what actually goes on the
-        // wire (via GpxFileProvider.getType for content:// URIs); the intent's
-        // own type does not reach the transfer. null => getType returns null and
-        // OPP falls back to the intent type "*/*".
-        val btLabel = TextView(this).apply {
-            textSize = 14f
-            text = "Bluetooth test — try each until OsmAnd opens on the naviceiver:"
-            setPadding(0, 16, 0, 8)
+        shareButton = Button(this).apply {
+            text = "Share GPX via Bluetooth"
+            isEnabled = false
+            setOnClickListener { shareGpx() }
         }
-        layout.addView(btLabel)
-
-        val candidates = listOf(
-            "BT: octet-stream" to "application/octet-stream",
-            "BT: text/xml" to "text/xml",
-            "BT: gpx+xml" to "application/gpx+xml",
-            "BT: */*" to null,
-        )
-        for ((label, obexType) in candidates) {
-            val b = Button(this).apply {
-                text = label
-                isEnabled = false
-                setOnClickListener { sendViaBluetooth(obexType) }
-            }
-            btButtons.add(b)
-            layout.addView(b)
-        }
+        layout.addView(shareButton)
 
         osmandButton = Button(this).apply {
             text = "Open in OsmAnd"
@@ -153,7 +132,7 @@ class ShareReceiverActivity : AppCompatActivity() {
                     nameField.requestFocus()
 
                     gpxFile = null
-                    btButtons.forEach { it.isEnabled = true }
+                    shareButton.isEnabled = true
                     osmandButton.isEnabled = true
                 } else {
                     statusText.text = "✗ Could not extract coordinates from:\n\n$rawText"
@@ -168,7 +147,15 @@ class ShareReceiverActivity : AppCompatActivity() {
             timeZone = TimeZone.getTimeZone("UTC")
         }.format(Date())
 
-        val filename = "nav_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())}.gpx"
+        // Name the file after an ASCII slug of the location so it is easy to
+        // spot among received files on the naviceiver.
+        val slug = Normalizer.normalize(name, Normalizer.Form.NFD)
+            .replace(Regex("\\p{M}+"), "")        // drop accent marks (ü -> u)
+            .replace(Regex("[^A-Za-z0-9]+"), "_") // non-alphanumerics -> _
+            .take(80)
+            .trim('_')
+            .ifBlank { "location" }
+        val filename = "gpxshare_$slug.gpx"
         val file = File(cacheDir, filename)
 
         // Escape XML special chars in name
@@ -194,7 +181,7 @@ class ShareReceiverActivity : AppCompatActivity() {
         return FileProvider.getUriForFile(this, "${packageName}.fileprovider", file)
     }
 
-    private fun sendViaBluetooth(obexType: String?) {
+    private fun shareGpx() {
         val lat = extractedLat ?: return
         val lon = extractedLon ?: return
         val name = nameField.text.toString().ifBlank { "Destination" }
@@ -205,27 +192,25 @@ class ShareReceiverActivity : AppCompatActivity() {
         gpxFile = file
         val uri = getShareUri(file)
 
-        // This is the value the OBEX Type header carries on the wire. For a
-        // content:// URI, Bluetooth OPP reads it from GpxFileProvider.getType,
-        // NOT from the intent's type — so this is the only lever that matters.
-        GpxFileProvider.typeOverride = obexType
-        val intentType = obexType ?: "*/*"
-
-        // Target BluetoothOppLauncherActivity directly so arbitrary types are
-        // not filtered out by the OPP intent-filter (octet-stream / gpx+xml /
-        // */* do not match it).
+        // The naviceiver accepts GPX only when the OBEX Type header is text/xml;
+        // GpxFileProvider.getType() supplies that for the content:// URI.
         val intent = Intent(Intent.ACTION_SEND).apply {
-            type = intentType
+            type = "text/xml"
             putExtra(Intent.EXTRA_STREAM, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            component = ComponentName(BLUETOOTH_PACKAGE, BLUETOOTH_OPP_ACTIVITY)
         }
-        Log.i(TAG, "TEST obexType=${obexType ?: "null(->intent)"} intentType=$intentType uri=$uri file=${file.name}")
+
+        // Go straight to Bluetooth's device picker via the OPP launcher; fall
+        // back to the system share sheet if it isn't present on this device.
         try {
-            startActivity(intent)
+            val bt = Intent(intent).apply {
+                component = ComponentName(BLUETOOTH_PACKAGE, BLUETOOTH_OPP_ACTIVITY)
+            }
+            Log.i(TAG, "shareGpx: type=${intent.type}, uri=$uri, file=${file.name}")
+            startActivity(bt)
         } catch (e: ActivityNotFoundException) {
-            Log.w(TAG, "Bluetooth OPP activity not found", e)
-            Toast.makeText(this, "Bluetooth OPP not available on this device", Toast.LENGTH_LONG).show()
+            Log.w(TAG, "Bluetooth OPP activity not found; opening share sheet", e)
+            startActivity(Intent.createChooser(intent, "Share GPX via…"))
         }
     }
 
